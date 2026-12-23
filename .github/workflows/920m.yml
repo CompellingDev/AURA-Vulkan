@@ -1,0 +1,75 @@
+name: Build experimental 920M Vulkan DLL
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 100
+    env:
+      VULKAN_VERSION: 1.4.357.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: cbe12fcefd4a7380bc3fafce8b91f6309e0f79f4
+          persist-credentials: false
+      - name: Apply Vulkan 1.1 compatibility experiment
+        shell: python
+        run: |
+          from pathlib import Path
+          import re
+          root=Path("ggml/src/ggml-vulkan")
+          p=root/"ggml-vulkan.cpp"
+          s=p.read_text(encoding="utf8")
+          def edit(a,b,n=1):
+              global s
+              assert s.count(a)==n,a
+              s=s.replace(a,b)
+          edit("VkPhysicalDeviceVulkan11Features vk11_features;", "VkPhysicalDevice16BitStorageFeatures vk11_features{};",3)
+          edit("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES","VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES",3)
+          # Keep unsupported optional 1.2 fields zero. Chain extension data through storage.
+          edit("VkPhysicalDeviceVulkan12Features vk12_features;", "VkPhysicalDeviceVulkan12Features vk12_features{};",2)
+          edit("vk11_features.pNext = &vk12_features;", "vk11_features.pNext = nullptr;",2)
+          edit("last_struct = (VkBaseOutStructure *)&vk12_features;", "last_struct = (VkBaseOutStructure *)&vk11_features;",2)
+          edit("driver_props.pNext = &vk11_props;", "driver_props.pNext = nullptr;")
+          edit("vk11_props.pNext = &vk12_props;", "")
+          edit("last_struct = (VkBaseOutStructure *)&vk12_props;", "last_struct = (VkBaseOutStructure *)&driver_props;")
+          s=s.replace("vk11_props.subgroupSupported","subgroup_props.supported").replace("vk11_props.subgroupQuadOperationsInAllStages","subgroup_props.quadOperationsInAllStages")
+          edit("vk::PhysicalDeviceVulkan11Properties vk11_props;", "")
+          edit('device_extensions.push_back("VK_KHR_16bit_storage");','GGML_LOG_INFO("AURA: Vulkan 1.1 storageBuffer16BitAccess confirmed.\\n");\n        device_extensions.push_back("VK_KHR_16bit_storage");')
+          s,n=re.subn(r'device->support_async = \(device->vendor_id.*?;', 'device->support_async = false;',s,flags=re.S)
+          assert n==1
+          edit('device->async_use_transfer_queue = prefers_transfer_queue || (getenv("GGML_VK_ASYNC_USE_TRANSFER_QUEUE") != nullptr);','device->async_use_transfer_queue = false;')
+          edit("si.setPNext(&tl_submit_infos[idx]);","GGML_ASSERT(submission.wait_semaphores.empty() && submission.signal_semaphores.empty());")
+          for name in ["events","async"]:
+              s,n=re.subn(r'(/\* \.'+name+r' += \*/ )true,',r'\1false,',s)
+              assert n==1
+          edit('/* .event_new            = */ ggml_backend_vk_device_event_new,','/* .event_new            = */ nullptr,')
+          edit('h->queue = device->device.getQueue2(queue_info2);','h->queue = device->device.getQueue2(queue_info2);\n    if (!h->queue && !device->has_internally_synchronized_queues) h->queue = device->device.getQueue(queue_family_index, queue_index);')
+          assert 'vk11_props.' not in s
+          p.write_text(s,encoding='utf8')
+          p=root/'ggml-vulkan-shaderc.cpp'
+          s=p.read_text(encoding='utf8')
+          edit('shaderc_env_version_vulkan_1_2','shaderc_env_version_vulkan_1_1')
+          edit('shaderc_spirv_version_1_5','shaderc_spirv_version_1_3')
+          edit('SPV_ENV_VULKAN_1_2','SPV_ENV_VULKAN_1_1')
+          p.write_text(s,encoding='utf8')
+      - name: Install Vulkan SDK on runner
+        shell: pwsh
+        run: |
+          $v = $env:VULKAN_VERSION
+          $exe = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$v/windows/vulkansdk-windows-X64-$v.exe" -OutFile $exe
+          $p = Start-Process -FilePath $exe -ArgumentList '--accept-licenses --default-answer --confirm-command install' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "SDK install failed" }
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$v"
+      - name: Configure x64
+        run: cmake -S . -B build -A x64 -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_BACKEND_DL=ON -DLLAMA_BUILD_BORINGSSL=ON
+      - name: Compile
+        run: cmake --build build --config Release --target ggml-vulkan --parallel 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 920m-experimental-b13638
+          path: build/bin/Release/ggml-vulkan.dll
+          if-no-files-found: error
